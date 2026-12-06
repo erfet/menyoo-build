@@ -1,0 +1,52 @@
+name: build patched menyoo
+
+# Started by hand: Actions tab -> "build patched menyoo" -> Run workflow.
+on:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+
+    steps:
+      # Git for Windows rewrites line endings on checkout by default, and a
+      # patch written with Unix endings will not apply to a rewritten tree.
+      - name: Leave line endings alone
+        run: git config --global core.autocrlf false
+
+      - name: This repository, for the patch
+        uses: actions/checkout@v4
+        with:
+          path: patch
+
+      - name: The Menyoo source
+        uses: actions/checkout@v4
+        with:
+          repository: joeplenty/menyoo-dx12
+          # Pinned to the commit the patch was written against (v3.1.1). Drop
+          # this line to build the newest source - the patch may then need
+          # redoing if that part of the file has moved.
+          ref: d65576e1d9fba1a2075c82b821ac13208e6e353f
+          path: menyoo
+
+      - name: Apply the fix
+        working-directory: menyoo
+        run: git apply --verbose ${{ github.workspace }}/patch/fix.patch
+
+      - name: Current stable Rust
+        run: rustup update stable --no-self-update
+
+      - name: Build
+        working-directory: menyoo
+        run: cargo build --release
+
+      - name: Package
+        working-directory: menyoo
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -SkipBuild
+
+      - name: Upload the finished package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Menyoo-DX12-patched
+          path: menyoo/dist/
+          if-no-files-found: error
