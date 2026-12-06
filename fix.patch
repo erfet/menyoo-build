@@ -1,1 +1,130 @@
-menyoo-haspov-fix.patch
+diff --git a/src/lib.rs b/src/lib.rs
+index 2acc8d6..203531e 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1277,6 +1277,8 @@ fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
+ const JOY_RETURNALL: u32 = 0x0000_00FF;
+ const JOY_RETURN_BASIC: u32 = 0x0000_00C3; // X | Y | POV | BUTTONS fallback for picky HID drivers
+ const JOY_POVCENTERED: u32 = 0xFFFF;
++/// `JOYCAPS_HASPOV` from `mmsystem.h`: the device really has a point-of-view hat.
++const JOYCAPS_HASPOV: u32 = 0x0010;
+ const SONY_VID: u16 = 0x054C;
+ const MICROSOFT_VID: u16 = 0x045E;
+ 
+@@ -1534,6 +1536,56 @@ fn joy_has_activity(info: &JoyInfoEx) -> bool {
+ }
+ 
+ #[inline]
++/// Per-slot `JOYCAPS_HASPOV` answer: `0` not asked yet, `1` no hat, `2` has one.
++/// Capabilities do not change while a device stays plugged in, so asking once per
++/// slot keeps the 125 Hz fast path free of an extra `joyGetDevCapsW` per poll.
++static JOY_SLOT_POV: [AtomicU8; 16] = [const { AtomicU8::new(0) }; 16];
++
++/// Whether the device in `slot` reports a POV hat. A slot whose capabilities
++/// cannot be read is taken at its word, which is the behaviour before this
++/// existed.
++fn slot_has_pov(joy: &WinmmJoyFns, slot: u32) -> bool {
++    let idx = slot as usize;
++    if idx >= JOY_SLOT_POV.len() {
++        return true;
++    }
++    match JOY_SLOT_POV[idx].load(Ordering::Relaxed) {
++        1 => false,
++        2 => true,
++        _ => {
++            let mut caps = JoyCapsW::default();
++            // SAFETY: valid `winmm!joyGetDevCapsW` entrypoint and sized `JoyCapsW`.
++            let readable = unsafe {
++                (joy.get_dev_caps_w)(idx, &mut caps, std::mem::size_of::<JoyCapsW>() as u32)
++            } == 0;
++            let has = !readable || (caps.w_caps & JOYCAPS_HASPOV) != 0;
++            JOY_SLOT_POV[idx].store(if has { 2 } else { 1 }, Ordering::Relaxed);
++            has
++        }
++    }
++}
++
++/// Reads a slot and drops `dwPOV` when the device has no hat to report it with.
++///
++/// `joyGetPosEx` is asked for `JOY_RETURNALL`, so it writes `dwPOV` whether or not
++/// there is a hat behind it. The documented value for a device without one is
++/// `JOY_POVCENTERED`, but drivers commonly write `0` instead - and `0` is a valid
++/// heading, straight up. `translate_joy_to_bridge` then raises D-Pad Up on every
++/// poll, `pad_sample_from_joy` sees a non-zero mask and marks the device active,
++/// and it is taken as the pad in preference to everything idle. The menu scrolls
++/// without end and nothing can be clicked.
++///
++/// Keyboard-and-mouse users are the ones this catches: an analog keyboard such as
++/// a Hall-effect Keychron registers as a game controller and lands on an early
++/// slot, so it is the device WinMM answers for first.
++fn read_joy_pos_ex_checked(joy: &WinmmJoyFns, slot: u32) -> Option<JoyInfoEx> {
++    let mut info = read_joy_pos_ex(joy.get_pos_ex, slot)?;
++    if !slot_has_pov(joy, slot) {
++        info.dw_pov = JOY_POVCENTERED;
++    }
++    Some(info)
++}
++
+ fn read_joy_pos_ex(get_pos_ex: JoyGetPosExFn, slot: u32) -> Option<JoyInfoEx> {
+     let mut info = JoyInfoEx::default();
+     // SAFETY: valid `winmm!joyGetPosEx` entrypoint and size-initialized `JoyInfoEx`.
+@@ -1850,7 +1902,7 @@ fn poll_winmm_sample(now_ms: u64, skip_xbox_slots: bool) -> Option<PadSample> {
+     let active_slot = JOY_ACTIVE_SLOT.load(Ordering::Relaxed);
+     if active_slot >= 0 {
+         let active_u32 = active_slot as u32;
+-        if let Some(info) = read_joy_pos_ex(joy.get_pos_ex, active_u32) {
++        if let Some(info) = read_joy_pos_ex_checked(&joy, active_u32) {
+             let kind = JOY_ACTIVE_KIND.load(Ordering::Relaxed);
+             let allowed = !skip_xbox_slots || kind != PAD_KIND_XBOX;
+             if allowed {
+@@ -1868,7 +1920,7 @@ fn poll_winmm_sample(now_ms: u64, skip_xbox_slots: bool) -> Option<PadSample> {
+                         if slot == active_u32 {
+                             continue;
+                         }
+-                        let Some(other_info) = read_joy_pos_ex(joy.get_pos_ex, slot) else {
++                        let Some(other_info) = read_joy_pos_ex_checked(&joy, slot) else {
+                             continue;
+                         };
+                         let other_kind = probe_slot_kind(slot);
+@@ -1912,7 +1964,7 @@ fn poll_winmm_sample(now_ms: u64, skip_xbox_slots: bool) -> Option<PadSample> {
+     let mut idle_ps: Option<(i32, PadSample)> = None;
+     let mut idle_generic: Option<(i32, u8, PadSample)> = None;
+     for slot in 0u32..16u32 {
+-        let Some(info) = read_joy_pos_ex(joy.get_pos_ex, slot) else {
++        let Some(info) = read_joy_pos_ex_checked(&joy, slot) else {
+             continue;
+         };
+         let kind = probe_slot_kind(slot);
+@@ -3458,6 +3510,32 @@ pub(crate) static TEST_INPUT_LOCK: Mutex<()> = Mutex::new(());
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn device_without_pov_hat_is_not_a_dpad_held_up() {
++        // An analog keyboard, a wheel, or any HID device WinMM answers for that has
++        // no POV hat. `joyGetPosEx` writes `dwPOV` regardless; the documented value
++        // for such a device is `JOY_POVCENTERED`, but drivers commonly write 0,
++        // which is a valid heading - straight up.
++        let mut info = JoyInfoEx::default();
++        info.dw_pov = 0;
++
++        let raw = pad_sample_from_joy(&info, PAD_KIND_GENERIC);
++        assert_eq!(raw.mask & 0x0040, 0x0040, "taken at face value this reads as D-Pad Up");
++        assert!(raw.active, "and that makes the device look active, so it wins the slot");
++
++        // What `read_joy_pos_ex_checked` does once the capability says there is no hat.
++        info.dw_pov = JOY_POVCENTERED;
++        let fixed = pad_sample_from_joy(&info, PAD_KIND_GENERIC);
++        assert_eq!(fixed.mask & 0x03C0, 0, "no D-Pad direction may be reported");
++        assert!(!fixed.active, "and an untouched keyboard must not count as an active pad");
++
++        // A real pad that has a hat and really is pushed up keeps working.
++        let mut pad = JoyInfoEx::default();
++        pad.dw_pov = 0;
++        let pressed = pad_sample_from_joy(&pad, PAD_KIND_GENERIC);
++        assert_eq!(pressed.mask & 0x0040, 0x0040);
++    }
++
+     #[test]
+     fn renders_menyoo_main_postfx_banners_and_mouse_cleanly() {
+         let _guard = TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
