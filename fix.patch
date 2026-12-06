@@ -1,5 +1,5 @@
 diff --git a/src/lib.rs b/src/lib.rs
-index 2acc8d6..203531e 100644
+index 2acc8d6..7f6f301 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -1277,6 +1277,8 @@ fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
@@ -11,10 +11,10 @@ index 2acc8d6..203531e 100644
  const SONY_VID: u16 = 0x054C;
  const MICROSOFT_VID: u16 = 0x045E;
  
-@@ -1534,6 +1536,56 @@ fn joy_has_activity(info: &JoyInfoEx) -> bool {
+@@ -1533,6 +1535,56 @@ fn joy_has_activity(info: &JoyInfoEx) -> bool {
+     info.dw_buttons != 0 || pov_active || lx_delta > 8000 || ly_delta > 8000
  }
  
- #[inline]
 +/// Per-slot `JOYCAPS_HASPOV` answer: `0` not asked yet, `1` no hat, `2` has one.
 +/// Capabilities do not change while a device stays plugged in, so asking once per
 +/// slot keeps the 125 Hz fast path free of an extra `joyGetDevCapsW` per poll.
@@ -49,10 +49,10 @@ index 2acc8d6..203531e 100644
 +/// `joyGetPosEx` is asked for `JOY_RETURNALL`, so it writes `dwPOV` whether or not
 +/// there is a hat behind it. The documented value for a device without one is
 +/// `JOY_POVCENTERED`, but drivers commonly write `0` instead - and `0` is a valid
-+/// heading, straight up. `translate_joy_to_bridge` then raises D-Pad Up on every
-+/// poll, `pad_sample_from_joy` sees a non-zero mask and marks the device active,
-+/// and it is taken as the pad in preference to everything idle. The menu scrolls
-+/// without end and nothing can be clicked.
++/// heading, straight up. Both `translate_joy_to_bridge` and `joy_has_activity`
++/// then read it as D-Pad Up, so `pad_sample_from_joy` marks the device active and
++/// it is taken as the pad ahead of everything idle. The menu scrolls without end
++/// and nothing can be clicked.
 +///
 +/// Keyboard-and-mouse users are the ones this catches: an analog keyboard such as
 +/// a Hall-effect Keychron registers as a game controller and lands on an early
@@ -65,9 +65,9 @@ index 2acc8d6..203531e 100644
 +    Some(info)
 +}
 +
+ #[inline]
  fn read_joy_pos_ex(get_pos_ex: JoyGetPosExFn, slot: u32) -> Option<JoyInfoEx> {
      let mut info = JoyInfoEx::default();
-     // SAFETY: valid `winmm!joyGetPosEx` entrypoint and size-initialized `JoyInfoEx`.
 @@ -1850,7 +1902,7 @@ fn poll_winmm_sample(now_ms: u64, skip_xbox_slots: bool) -> Option<PadSample> {
      let active_slot = JOY_ACTIVE_SLOT.load(Ordering::Relaxed);
      if active_slot >= 0 {
@@ -95,7 +95,7 @@ index 2acc8d6..203531e 100644
              continue;
          };
          let kind = probe_slot_kind(slot);
-@@ -3458,6 +3510,32 @@ pub(crate) static TEST_INPUT_LOCK: Mutex<()> = Mutex::new(());
+@@ -3458,6 +3510,33 @@ pub(crate) static TEST_INPUT_LOCK: Mutex<()> = Mutex::new(());
  mod tests {
      use super::*;
  
@@ -112,7 +112,8 @@ index 2acc8d6..203531e 100644
 +        assert_eq!(raw.mask & 0x0040, 0x0040, "taken at face value this reads as D-Pad Up");
 +        assert!(raw.active, "and that makes the device look active, so it wins the slot");
 +
-+        // What `read_joy_pos_ex_checked` does once the capability says there is no hat.
++        // What `read_joy_pos_ex_checked` leaves behind once the capability bit says
++        // there is no hat to report.
 +        info.dw_pov = JOY_POVCENTERED;
 +        let fixed = pad_sample_from_joy(&info, PAD_KIND_GENERIC);
 +        assert_eq!(fixed.mask & 0x03C0, 0, "no D-Pad direction may be reported");
